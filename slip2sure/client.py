@@ -27,6 +27,7 @@ from .model import (
     Slip2SureApplication,
     Slip2SureApplicationInput,
     Slip2SureBankSlip,
+    Slip2SureSlip,
     Slip2SureTransactionList,
     Slip2SureTruemoney,
     Slip2SureUserCredit,
@@ -224,6 +225,64 @@ class Slip2SureAPI:
         """
         _detect_image(file)
         return await self.scanBankSlipByBase64(base64.b64encode(file).decode("ascii"))
+
+    async def scanSlipByFile(self, file: bytes) -> Slip2SureSlip:
+        """Verify a slip image of either kind, detected from its QR code.
+
+        The server decides whether it is a Thai bank slip or a TrueMoney
+        Wallet slip; ``result.kind`` says which, and ``result.info`` has the
+        matching shape. Credits charged depend on the kind. A slip that is
+        neither fails with ``SLIP_INVALID``.
+
+        Args:
+            file: The slip image as bytes. Must be PNG or JPEG.
+        """
+        payload = await self._scan_image("/slip/v1/verifyByFile", file)
+        return Slip2SureSlip(**payload)
+
+    async def scanSlipByPayload(self, payload: str) -> Slip2SureSlip:
+        """Verify a slip of either kind from the payload in its QR code."""
+        if not payload:
+            raise Slip2SureValidationError(
+                ErrorCode.VALIDATE_ERROR.value, "payload is empty"
+            )
+
+        body = await self._request(
+            "POST",
+            "/slip/v1/verifyByPayload",
+            json_body={"payload": payload},
+            retryable=True,
+        )
+        return Slip2SureSlip(**body)
+
+    async def scanSlipByBase64(self, encoded: str) -> Slip2SureSlip:
+        """Verify a slip of either kind from a base64 encoded image.
+
+        A ``data:image/png;base64,`` prefix is stripped if present, since the
+        API expects the bare encoding.
+        """
+        encoded = _DATA_URL_PREFIX.sub("", encoded.strip()).strip()
+        if not encoded:
+            raise Slip2SureValidationError(
+                ErrorCode.VALIDATE_ERROR.value, "base64 image is empty"
+            )
+
+        body = await self._request(
+            "POST",
+            "/slip/v1/verifyByBase64",
+            json_body={"payload": encoded},
+            retryable=True,
+        )
+        return Slip2SureSlip(**body)
+
+    async def scanSlipByImage(self, file: bytes) -> Slip2SureSlip:
+        """Verify a slip of either kind by base64 encoding ``file`` for the caller.
+
+        Prefer :meth:`scanSlipByFile`, which uploads the bytes directly. This
+        exists for callers whose infrastructure cannot send multipart bodies.
+        """
+        _detect_image(file)
+        return await self.scanSlipByBase64(base64.b64encode(file).decode("ascii"))
 
     # --- Transactions ------------------------------------------------------
 
@@ -599,6 +658,10 @@ class Slip2SureAPI:
     scan_bank_slip_by_file = scanBankSlipByFile
     scan_bank_slip_by_base64 = scanBankSlipByBase64
     scan_bank_slip_by_image = scanBankSlipByImage
+    scan_slip_by_file = scanSlipByFile
+    scan_slip_by_payload = scanSlipByPayload
+    scan_slip_by_base64 = scanSlipByBase64
+    scan_slip_by_image = scanSlipByImage
     get_all_transactions = getAllTransactions
     get_user_credit = getUserCredit
     get_applications = getApplications

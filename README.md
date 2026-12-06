@@ -69,6 +69,10 @@ the same function.
 | `scanBankSlipByFile(file)` | `POST /bank/v0/verifyByFile` |
 | `scanBankSlipByBase64(encoded)` | `POST /bank/v0/verifyByBase64` |
 | `scanBankSlipByImage(file)` | same, base64 encoding the image for you |
+| `scanSlipByPayload(payload)` | `POST /slip/v1/verifyByPayload` (auto-detect bank or TrueMoney) |
+| `scanSlipByFile(file)` | `POST /slip/v1/verifyByFile` (auto-detect) |
+| `scanSlipByBase64(encoded)` | `POST /slip/v1/verifyByBase64` (auto-detect) |
+| `scanSlipByImage(file)` | same, base64 encoding the image for you |
 | `getAllTransactions(...)` | `GET /transaction/getAllTransactions` |
 
 ### Account and management — needs the User API Token
@@ -91,6 +95,34 @@ Configure both if you use both.
 ```py
 client = Slip2SureAPI("YOUR_API_KEY", user_api_token="YOUR_USER_API_TOKEN")
 ```
+
+### Auto-detect slip
+
+When you do not know whether a customer sent a bank slip or a TrueMoney Wallet
+slip, let the server decide. It reads the slip's QR code and returns a
+`Slip2SureSlip` whose `kind` says what it found: `"bank"` or `"truemoney"`.
+`info` then has the same shape as the matching dedicated call — a
+`Slip2SureBankSlipInfo` (as from `scanBankSlipBy*`) or a
+`Slip2SureTruemoneyInfo` (as from `scanTruemoneySlip`) — so branch on `kind`
+before reading it. Credits charged depend on the kind detected.
+
+```py
+from slip2sure import SlipKind
+
+with open("FILE_PATH", "rb") as f:
+    result = await client.scanSlipByFile(f.read())
+
+if result.kind == SlipKind.BANK:            # or == "bank"
+    print("bank", result.info.amount, result.info.transRef)
+elif result.kind == SlipKind.TRUEMONEY:     # or == "truemoney"
+    print("truemoney", result.info.amount, result.info.transaction_id)
+```
+
+`result.bank` and `result.truemoney` return `info` already narrowed to the
+matching type, or `None` for the other kind, which keeps type checkers happy.
+A slip that is neither kind raises `Slip2SureValidationError` with code
+`SLIP_INVALID`. `scanSlipByPayload`, `scanSlipByBase64` and `scanSlipByImage`
+work the same way.
 
 ### Bank slip from an image
 
@@ -193,7 +225,7 @@ except Slip2SureError as exc:
 | Exception | Codes |
 | --- | --- |
 | `Slip2SureAuthError` | `INVALID_HEADER`, `UNAUTHORIZED`, `APPLICATION_LOCKED` |
-| `Slip2SureValidationError` | `VALIDATE_ERROR`, `FILE_REQUIRED`, `FILE_TOO_LARGE`, `FILE_NOT_SUPPORTED` |
+| `Slip2SureValidationError` | `VALIDATE_ERROR`, `FILE_REQUIRED`, `FILE_TOO_LARGE`, `FILE_NOT_SUPPORTED`, `SLIP_INVALID` |
 | `Slip2SureCreditError` | `CREDIT_INSUFFIENCT` |
 | `Slip2SureNotFoundError` | `SLIP_NOT_EXIST` |
 | `Slip2SureServerError` | `SERVER_ERROR`, `SERVICE_ERROR`, `SERVICE_TIMEOUT` |

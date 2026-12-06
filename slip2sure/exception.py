@@ -44,6 +44,7 @@ class ErrorCode(str, Enum):
     FILE_REQUIRED = "FILE_REQUIRED"
     FILE_TOO_LARGE = "FILE_TOO_LARGE"
     FILE_NOT_SUPPORTED = "FILE_NOT_SUPPORTED"
+    SLIP_INVALID = "SLIP_INVALID"
     SLIP_NOT_EXIST = "SLIP_NOT_EXIST"
     SLIP_QRCODE_NOT_EXIST = "SLIP_QRCODE_NOT_EXIST"
     SLIP_BBL_PENDING = "SLIP_BBL_PENDING"
@@ -127,6 +128,9 @@ _CODE_TO_ERROR: dict[str, type[Slip2SureError]] = {
     ErrorCode.FILE_REQUIRED.value: Slip2SureValidationError,
     ErrorCode.FILE_TOO_LARGE.value: Slip2SureValidationError,
     ErrorCode.FILE_NOT_SUPPORTED.value: Slip2SureValidationError,
+    # Returned by the auto-detect endpoints for a slip that is neither a bank
+    # slip nor a TrueMoney slip.
+    ErrorCode.SLIP_INVALID.value: Slip2SureValidationError,
     ErrorCode.CREDIT_INSUFFIENCT.value: Slip2SureCreditError,
     ErrorCode.SLIP_NOT_EXIST.value: Slip2SureNotFoundError,
     ErrorCode.SLIP_QRCODE_NOT_EXIST.value: Slip2SureNotFoundError,
