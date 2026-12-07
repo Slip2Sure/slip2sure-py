@@ -109,6 +109,7 @@ APP_OK = {
     "description": "",
     "usage": 50,
     "whitelist_ips": ["203.0.113.10"],
+    "api_version": "2026-12-08",
     "created_at": "2025-02-14T16:14:30.322Z",
     "updated_at": "2025-02-14T16:14:30.322Z",
 }
@@ -336,6 +337,7 @@ class TestApplicationManagement(ClientTestCase):
         self.assertEqual(len(apps), 1)
         self.assertEqual(apps[0].id, "app-1")
         self.assertEqual(apps[0].whitelist_ips, ["203.0.113.10"])
+        self.assertEqual(apps[0].api_version, "2026-12-08")
         self.assertEqual(apps[0].created_at.year, 2025)
         self.assertEqual(self.seen["auth"], "Bearer USER_TOKEN")
 
@@ -360,6 +362,11 @@ class TestApplicationManagement(ClientTestCase):
         await client.updateApplication("app-1", "My store stop (V3)")
         self.assertEqual(self.seen["method"], "PUT")
         self.assertEqual(self.seen["path"], "/management/application/app-1")
+        # api_version is sent only when given (left out = unchanged).
+        self.assertNotIn("api_version", self.seen["body"])
+
+        await client.updateApplication("app-1", "V4", api_version="2025-02-07")
+        self.assertEqual(self.seen["body"]["api_version"], "2025-02-07")
 
         key = await client.getApplicationApiKey("app-1")
         self.assertEqual(key.api_key, "NEW_KEY")

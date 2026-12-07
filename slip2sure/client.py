@@ -386,6 +386,7 @@ class Slip2SureAPI:
         name: str,
         description: str = "",
         whitelist_ips: list[str] | None = None,
+        api_version: str | None = None,
     ) -> Slip2SureApplication:
         """Create an application and return it with its API key.
 
@@ -396,14 +397,19 @@ class Slip2SureAPI:
         Args:
             whitelist_ips: IPs allowed to use the key. Pass ``["*"]`` to allow
                 every IP.
+            api_version: The API version for requests without
+                ``x-api-version``. ``None`` uses the latest.
         """
         payload = Slip2SureApplicationInput(
-            name=name, description=description, whitelist_ips=whitelist_ips or []
+            name=name,
+            description=description,
+            whitelist_ips=whitelist_ips or [],
+            api_version=api_version,
         )
         body = await self._request(
             "POST",
             _MANAGEMENT_PATH,
-            json_body=payload.model_dump(),
+            json_body=payload.model_dump(exclude_none=True),
             auth=_AUTH_USER_TOKEN,
         )
         return Slip2SureApplication(**body)
@@ -414,15 +420,23 @@ class Slip2SureAPI:
         name: str,
         description: str = "",
         whitelist_ips: list[str] | None = None,
+        api_version: str | None = None,
     ) -> Slip2SureApplication:
-        """Replace an application's name, description and IP whitelist."""
+        """Replace an application's name, description and IP whitelist.
+
+        ``api_version`` changes the version for requests without
+        ``x-api-version``; ``None`` leaves it unchanged.
+        """
         payload = Slip2SureApplicationInput(
-            name=name, description=description, whitelist_ips=whitelist_ips or []
+            name=name,
+            description=description,
+            whitelist_ips=whitelist_ips or [],
+            api_version=api_version,
         )
         body = await self._request(
             "PUT",
             _application_path(app_id),
-            json_body=payload.model_dump(),
+            json_body=payload.model_dump(exclude_none=True),
             auth=_AUTH_USER_TOKEN,
         )
         return Slip2SureApplication(**body)

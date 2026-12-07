@@ -202,6 +202,11 @@ does not depend on the version set on the application. Pass
 `api_version="2025-02-07"` to `Slip2SureAPI(...)` to keep the old error names.
 See [API versions](https://docs.slip2sure.com/api-versions).
 
+The version an application uses for requests *without* the header (other
+clients, curl) is its `api_version`: returned by `getApplications()` /
+`getApplication()` and set with `createApplication(..., api_version=...)` or
+`updateApplication(app_id, ..., api_version=...)`.
+
 ## Error handling
 
 Every failure is a `Slip2SureError` carrying `.code`, `.message` and
