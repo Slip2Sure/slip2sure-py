@@ -447,3 +447,96 @@ class TestNewErrorCodes(ClientTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+PENDING = {
+    "result": "SLIP_PENDING",
+    "message": "The bank / TrueMoney has not confirmed this transfer yet.",
+    "bank_code": "002",
+    "charged": False,
+    "retry_after": 95,
+    "next_check_at": "2026-12-07T07:03:00.000Z",
+    "checks_left": 5,
+}
+
+
+class TestApiVersion(ClientTestCase):
+    async def test_sends_x_api_version_on_both_credentials(self):
+        from slip2sure import API_VERSION
+
+        self.assertEqual(API_VERSION, "2026-12-08")
+        seen = []
+
+        async def handler(request):
+            seen.append(request.headers.get("x-api-version"))
+            if request.path.endswith("/user/credit"):
+                return web.json_response({"credit": "1.00"})
+            return web.json_response(BANK_OK)
+
+        url = await self.serve(handler)
+        await self.client(url).scanBankSlipByPayload("QR")
+        await self.client(url, user_api_token="T").getUserCredit()
+        await self.client(url, api_version="2025-02-07").scanBankSlipByPayload("QR")
+        self.assertEqual(seen, ["2026-12-08", "2026-12-08", "2025-02-07"])
+
+    async def test_slip_pending_details_and_no_retry(self):
+        calls = 0
+
+        async def handler(request):
+            nonlocal calls
+            calls += 1
+            return web.json_response(
+                PENDING,
+                status=404,
+                headers={"Retry-After": "95", "x-api-version": "2026-12-08"},
+            )
+
+        client = self.client(await self.serve(handler))
+        with self.assertRaises(Slip2SurePendingError) as ctx:
+            await client.scanBankSlipByPayload("QR")
+        error = ctx.exception
+        self.assertEqual(calls, 1)
+        self.assertEqual(error.code, "SLIP_PENDING")
+        self.assertTrue(error.is_pending())
+        self.assertTrue(error.is_code(ErrorCode.SLIP_BBL_PENDING))
+        self.assertEqual(error.retry_after, 95)
+        self.assertEqual(error.api_version, "2026-12-08")
+        self.assertEqual(
+            error.details,
+            {
+                "bank_code": "002",
+                "charged": False,
+                "retry_after": 95,
+                "next_check_at": "2026-12-07T07:03:00.000Z",
+                "checks_left": 5,
+            },
+        )
+
+    async def test_old_pending_name_uses_header_retry_after(self):
+        async def handler(request):
+            return web.json_response(
+                {"result": "SLIP_BBL_PENDING", "message": "m"},
+                status=404,
+                headers={"Retry-After": "30"},
+            )
+
+        client = self.client(await self.serve(handler), api_version="2025-02-07")
+        with self.assertRaises(Slip2SurePendingError) as ctx:
+            await client.scanBankSlipByPayload("QR")
+        self.assertTrue(ctx.exception.is_code(ErrorCode.SLIP_PENDING))
+        self.assertEqual(ctx.exception.retry_after, 30)
+
+    async def test_both_credit_names_raise_credit_error(self):
+        from slip2sure import Slip2SureCreditError
+
+        for code in ("CREDIT_INSUFFICIENT", "CREDIT_INSUFFIENCT"):
+            async def handler(request, code=code):
+                return web.json_response({"result": code, "message": "m"}, status=402)
+
+            client = self.client(await self.serve(handler))
+            with self.assertRaises(Slip2SureCreditError) as ctx:
+                await client.scanBankSlipByPayload("QR")
+            self.assertEqual(ctx.exception.code, code)
+            self.assertTrue(ctx.exception.is_code(ErrorCode.CREDIT_INSUFFICIENT))
+            self.assertFalse(ctx.exception.is_pending())
+            self.assertIsNone(ctx.exception.retry_after)

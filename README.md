@@ -195,6 +195,13 @@ billed twice.
 whatever the status: a retried gateway error could create a second application
 or rotate the key twice and discard the key the first attempt returned.
 
+## API version
+
+Every request sends `x-api-version: 2026-12-08` (`API_VERSION`), so the answer
+does not depend on the version set on the application. Pass
+`api_version="2025-02-07"` to `Slip2SureAPI(...)` to keep the old error names.
+See [API versions](https://docs.slip2sure.com/api-versions).
+
 ## Error handling
 
 Every failure is a `Slip2SureError` carrying `.code`, `.message` and
@@ -226,19 +233,25 @@ except Slip2SureError as exc:
 | --- | --- |
 | `Slip2SureAuthError` | `INVALID_HEADER`, `UNAUTHORIZED`, `APPLICATION_LOCKED` |
 | `Slip2SureValidationError` | `VALIDATE_ERROR`, `FILE_REQUIRED`, `FILE_TOO_LARGE`, `FILE_NOT_SUPPORTED`, `SLIP_INVALID` |
-| `Slip2SureCreditError` | `CREDIT_INSUFFIENCT` |
+| `Slip2SureCreditError` | `CREDIT_INSUFFICIENT` (`CREDIT_INSUFFIENCT` in `2025-02-07`) |
 | `Slip2SureNotFoundError` | `SLIP_NOT_EXIST` |
 | `Slip2SureServerError` | `SERVER_ERROR`, `SERVICE_ERROR`, `SERVICE_TIMEOUT` |
-| `Slip2SurePendingError` | `SLIP_BBL_PENDING` |
+| `Slip2SurePendingError` | `SLIP_PENDING` (`SLIP_BBL_PENDING` in `2025-02-07`) |
 | `Slip2SureTransportError` | connection failures and timeouts |
 
 `Slip2SureAuthError` also covers `IP_NOT_ALLOWED`, and `Slip2SureNotFoundError`
 also covers `SLIP_QRCODE_NOT_EXIST` and `TRANSACTION_NOT_EXIST`; v1 defined
 none of those four codes.
 
-`Slip2SurePendingError` is worth handling on its own: Bangkok Bank returns
-`SLIP_BBL_PENDING` for a few minutes after a transfer, and the same slip
-succeeds on a later attempt.
+`Slip2SurePendingError` (HTTP 404) is worth handling on its own: the bank or
+TrueMoney has not confirmed the transfer yet, and the same slip succeeds on a
+later attempt. The SDK does not retry it. Wait `exc.retry_after` seconds and
+send it again; `exc.details` holds `charged`, `next_check_at`, `checks_left`
+and, for bank slips, `bank_code`.
+
+Both names of a renamed code raise the same class, and `exc.is_code()` matches
+either name: `exc.is_code(ErrorCode.SLIP_PENDING)` is also true for
+`SLIP_BBL_PENDING`.
 
 A code this SDK predates still raises a plain `Slip2SureError` with `.code`
 intact, rather than being flattened or raising a `KeyError`.
