@@ -13,9 +13,11 @@ family of failures, or the base class to handle them all::
 """
 
 from enum import Enum
+from typing import Any
 
 __all__ = [
     "ErrorCode",
+    "canonical_code",
     "Slip2SureError",
     "Slip2SureAuthError",
     "Slip2SureValidationError",
@@ -32,7 +34,9 @@ class ErrorCode(str, Enum):
 
     Documented at https://app.slip2sure.com/user/api/docs/errorcode
 
-    ``CREDIT_INSUFFIENCT`` keeps the misspelling the API actually sends.
+    The names follow API version ``2026-12-08``, which this SDK requests. The
+    ``2025-02-07`` names (``SLIP_BBL_PENDING``, ``CREDIT_INSUFFIENCT``) stay
+    for clients pinned to that version and raise the same exception classes.
     """
 
     INVALID_HEADER = "INVALID_HEADER"
@@ -40,6 +44,8 @@ class ErrorCode(str, Enum):
     IP_NOT_ALLOWED = "IP_NOT_ALLOWED"
     VALIDATE_ERROR = "VALIDATE_ERROR"
     APPLICATION_LOCKED = "APPLICATION_LOCKED"
+    CREDIT_INSUFFICIENT = "CREDIT_INSUFFICIENT"
+    #: Deprecated: API version ``2025-02-07`` name of ``CREDIT_INSUFFICIENT``.
     CREDIT_INSUFFIENCT = "CREDIT_INSUFFIENCT"
     FILE_REQUIRED = "FILE_REQUIRED"
     FILE_TOO_LARGE = "FILE_TOO_LARGE"
@@ -47,6 +53,8 @@ class ErrorCode(str, Enum):
     SLIP_INVALID = "SLIP_INVALID"
     SLIP_NOT_EXIST = "SLIP_NOT_EXIST"
     SLIP_QRCODE_NOT_EXIST = "SLIP_QRCODE_NOT_EXIST"
+    SLIP_PENDING = "SLIP_PENDING"
+    #: Deprecated: API version ``2025-02-07`` name of ``SLIP_PENDING``.
     SLIP_BBL_PENDING = "SLIP_BBL_PENDING"
     TRANSACTION_NOT_EXIST = "TRANSACTION_NOT_EXIST"
     SERVER_ERROR = "SERVER_ERROR"
@@ -55,29 +63,102 @@ class ErrorCode(str, Enum):
     UNKNOWN_ERROR = "UNKNOWN_ERROR"
 
 
-class Slip2SureError(Exception):
-    """Base class for every Slip2Sure failure."""
+# Codes renamed between API versions: old name -> current name.
+_RENAMED = {
+    ErrorCode.SLIP_BBL_PENDING.value: ErrorCode.SLIP_PENDING.value,
+    ErrorCode.CREDIT_INSUFFIENCT.value: ErrorCode.CREDIT_INSUFFICIENT.value,
+}
 
-    def __init__(self, result: str, message: str, status_code: int | None = None):
+
+def canonical_code(code: str) -> str:
+    """The current name of ``code``, whichever API version sent it."""
+    code = code.value if isinstance(code, ErrorCode) else code
+    return _RENAMED.get(code, code)
+
+
+class Slip2SureError(Exception):
+    """Base class for every Slip2Sure failure.
+
+    Attributes:
+        code: The API error code, from the response's ``result`` field.
+        message: The server's message.
+        status_code: The HTTP status, or ``None`` for a client-side failure.
+        details: Every other field of the error body. For ``SLIP_PENDING``:
+            ``charged``, ``retry_after``, ``next_check_at``, ``checks_left``
+            and, for bank slips, ``bank_code``.
+        retry_after: Seconds to wait before retrying, from the body's
+            ``retry_after`` or the ``Retry-After`` header; ``None`` if absent.
+        api_version: The API version that answered (``x-api-version``).
+    """
+
+    def __init__(
+        self,
+        result: str,
+        message: str,
+        status_code: int | None = None,
+        *,
+        details: dict[str, Any] | None = None,
+        retry_after_header: str | None = None,
+        api_version: str | None = None,
+    ):
         super().__init__(f"[{result}] {message}")
         self.code = result
         self.message = message
         self.status_code = status_code
+        self.details: dict[str, Any] = dict(details or {})
+        self.retry_after = _retry_after_seconds(
+            self.details.get("retry_after"), retry_after_header
+        )
+        self.api_version = api_version
 
         # Kept so code written against earlier versions keeps working.
         self.errorCode = result
         self.errorMessage = message
 
+    def is_code(self, code: "str | ErrorCode") -> bool:
+        """Whether this error carries ``code``.
+
+        A code renamed between API versions matches under either name, so
+        ``is_code(ErrorCode.SLIP_PENDING)`` also matches ``SLIP_BBL_PENDING``.
+        """
+        return canonical_code(self.code) == canonical_code(code)
+
+    def is_pending(self) -> bool:
+        """Whether the bank or TrueMoney has not confirmed the slip yet."""
+        return self.is_code(ErrorCode.SLIP_PENDING)
+
     @classmethod
     def from_response(
-        cls, result: str, message: str, status_code: int | None = None
+        cls,
+        result: str,
+        message: str,
+        status_code: int | None = None,
+        *,
+        details: dict[str, Any] | None = None,
+        retry_after_header: str | None = None,
+        api_version: str | None = None,
     ) -> "Slip2SureError":
         """Build the most specific error class for ``result``.
 
         An unrecognised code still yields a ``Slip2SureError`` rather than
         raising, so a code added to the API after this release stays usable.
         """
-        return _CODE_TO_ERROR.get(result, cls)(result, message, status_code)
+        return _CODE_TO_ERROR.get(result, cls)(
+            result,
+            message,
+            status_code,
+            details=details,
+            retry_after_header=retry_after_header,
+            api_version=api_version,
+        )
+
+
+def _retry_after_seconds(body: Any, header: str | None) -> float | None:
+    if isinstance(body, (int, float)) and not isinstance(body, bool) and body >= 0:
+        return float(body)
+    if header and header.strip().isdigit():
+        return float(header.strip())
+    return None
 
 
 class Slip2SureAuthError(Slip2SureError):
@@ -101,10 +182,11 @@ class Slip2SureServerError(Slip2SureError):
 
 
 class Slip2SurePendingError(Slip2SureError):
-    """The slip is still awaiting confirmation at the bank.
+    """The bank or TrueMoney has not confirmed the transfer yet.
 
-    Raised for ``SLIP_BBL_PENDING``, which Bangkok Bank returns for a few
-    minutes after a transfer. Retry the same slip in 2-3 minutes.
+    Raised for ``SLIP_PENDING`` (``SLIP_BBL_PENDING`` in API version
+    ``2025-02-07``), HTTP 404. The SDK does not retry it: wait
+    :attr:`retry_after` seconds and send the same slip again.
     """
 
 
@@ -131,11 +213,13 @@ _CODE_TO_ERROR: dict[str, type[Slip2SureError]] = {
     # Returned by the auto-detect endpoints for a slip that is neither a bank
     # slip nor a TrueMoney slip.
     ErrorCode.SLIP_INVALID.value: Slip2SureValidationError,
+    ErrorCode.CREDIT_INSUFFICIENT.value: Slip2SureCreditError,
     ErrorCode.CREDIT_INSUFFIENCT.value: Slip2SureCreditError,
     ErrorCode.SLIP_NOT_EXIST.value: Slip2SureNotFoundError,
     ErrorCode.SLIP_QRCODE_NOT_EXIST.value: Slip2SureNotFoundError,
     ErrorCode.TRANSACTION_NOT_EXIST.value: Slip2SureNotFoundError,
     # Retryable by the caller after a short wait, so it gets its own class.
+    ErrorCode.SLIP_PENDING.value: Slip2SurePendingError,
     ErrorCode.SLIP_BBL_PENDING.value: Slip2SurePendingError,
     ErrorCode.SERVER_ERROR.value: Slip2SureServerError,
     ErrorCode.SERVICE_ERROR.value: Slip2SureServerError,

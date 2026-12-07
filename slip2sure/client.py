@@ -37,12 +37,17 @@ from .model import (
 
 __all__ = [
     "Slip2SureAPI",
+    "API_VERSION",
     "DEFAULT_BASE_URL",
     "DEFAULT_TIMEOUT",
     "DEFAULT_MAX_RETRIES",
 ]
 
 DEFAULT_BASE_URL = "https://api.slip2sure.com/api/v0"
+
+#: The API version this SDK is written for, sent as ``x-api-version`` on every
+#: request. https://docs.slip2sure.com/api-versions
+API_VERSION = "2026-12-08"
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_RETRY_BACKOFF = 0.5
@@ -111,6 +116,9 @@ class Slip2SureAPI:
         session: An ``aiohttp.ClientSession`` to use. When given, the caller
             keeps ownership and is responsible for closing it; otherwise the
             client creates one lazily and closes it in :meth:`close`.
+        api_version: The API version to request (``x-api-version``). Defaults
+            to :data:`API_VERSION`; pass ``"2025-02-07"`` to keep the old
+            error names.
 
     The client reuses a single session across calls, so prefer keeping one
     instance alive over building one per request::
@@ -132,9 +140,11 @@ class Slip2SureAPI:
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_backoff: float = DEFAULT_RETRY_BACKOFF,
         session: aiohttp.ClientSession | None = None,
+        api_version: str = API_VERSION,
     ):
         self._api_key = api_key
         self._user_api_token = user_api_token
+        self._api_version = api_version
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._max_retries = max(0, max_retries)
@@ -376,6 +386,7 @@ class Slip2SureAPI:
         name: str,
         description: str = "",
         whitelist_ips: list[str] | None = None,
+        api_version: str | None = None,
     ) -> Slip2SureApplication:
         """Create an application and return it with its API key.
 
@@ -386,14 +397,19 @@ class Slip2SureAPI:
         Args:
             whitelist_ips: IPs allowed to use the key. Pass ``["*"]`` to allow
                 every IP.
+            api_version: The API version for requests without
+                ``x-api-version``. ``None`` uses the latest.
         """
         payload = Slip2SureApplicationInput(
-            name=name, description=description, whitelist_ips=whitelist_ips or []
+            name=name,
+            description=description,
+            whitelist_ips=whitelist_ips or [],
+            api_version=api_version,
         )
         body = await self._request(
             "POST",
             _MANAGEMENT_PATH,
-            json_body=payload.model_dump(),
+            json_body=payload.model_dump(exclude_none=True),
             auth=_AUTH_USER_TOKEN,
         )
         return Slip2SureApplication(**body)
@@ -404,15 +420,23 @@ class Slip2SureAPI:
         name: str,
         description: str = "",
         whitelist_ips: list[str] | None = None,
+        api_version: str | None = None,
     ) -> Slip2SureApplication:
-        """Replace an application's name, description and IP whitelist."""
+        """Replace an application's name, description and IP whitelist.
+
+        ``api_version`` changes the version for requests without
+        ``x-api-version``; ``None`` leaves it unchanged.
+        """
         payload = Slip2SureApplicationInput(
-            name=name, description=description, whitelist_ips=whitelist_ips or []
+            name=name,
+            description=description,
+            whitelist_ips=whitelist_ips or [],
+            api_version=api_version,
         )
         body = await self._request(
             "PUT",
             _application_path(app_id),
-            json_body=payload.model_dump(),
+            json_body=payload.model_dump(exclude_none=True),
             auth=_AUTH_USER_TOKEN,
         )
         return Slip2SureApplication(**body)
@@ -567,7 +591,9 @@ class Slip2SureAPI:
                     raw = await response.read()
 
                     if response.status >= 400:
-                        error = self._parse_error(raw, response.status)
+                        error = self._parse_error(
+                            raw, response.status, response.headers
+                        )
                         if is_last or response.status not in _RETRYABLE_STATUS:
                             raise error
                         last_error = error
@@ -593,6 +619,7 @@ class Slip2SureAPI:
         headers = {
             "Accept": "application/json",
             "User-Agent": f"slip2sure-py/{VERSION}",
+            "x-api-version": self._api_version,
         }
         if auth == _AUTH_USER_TOKEN:
             headers["Authorization"] = f"Bearer {self._user_api_token}"
@@ -611,7 +638,7 @@ class Slip2SureAPI:
         return backoff / 2 + random.uniform(0, backoff / 2)
 
     @staticmethod
-    def _parse_error(raw: bytes, status: int) -> Slip2SureError:
+    def _parse_error(raw: bytes, status: int, headers: Any = None) -> Slip2SureError:
         """Turn an error body into an error.
 
         Degrades gracefully when the body is not the expected JSON, which a
@@ -627,7 +654,15 @@ class Slip2SureAPI:
                 status,
             )
 
-        return Slip2SureError.from_response(result, body.get("message", ""), status)
+        details = {k: v for k, v in body.items() if k not in ("result", "message")}
+        return Slip2SureError.from_response(
+            result,
+            body.get("message", ""),
+            status,
+            details=details,
+            retry_after_header=headers.get("Retry-After") if headers else None,
+            api_version=headers.get("x-api-version") if headers else None,
+        )
 
     @staticmethod
     def _parse_success(

@@ -20,6 +20,10 @@ class Slip2SureApplication(BaseModel):
     # The IPs allowed to use this application's API key. A single "*" entry
     # allows every IP.
     whitelist_ips: list[str] = []
+    # The API version used for this application's requests that send no
+    # x-api-version header (this SDK always sends one). None from API servers
+    # older than versioning.
+    api_version: str | None = None
     created_at: datetime
     updated_at: datetime
     # Set only by create_application, which is the one response that returns
@@ -34,6 +38,9 @@ class Slip2SureApplicationInput(BaseModel):
     description: str = ""
     # Use ["*"] to allow every IP.
     whitelist_ips: list[str] = []
+    # The API version for requests without x-api-version, e.g. "2026-12-08".
+    # None: the latest on create, unchanged on update.
+    api_version: str | None = None
 
 
 class Slip2SureAPIKey(BaseModel):
