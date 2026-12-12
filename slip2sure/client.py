@@ -23,10 +23,15 @@ from .exception import (
     Slip2SureValidationError,
 )
 from .model import (
+    QrOutput,
+    QrType,
     Slip2SureAPIKey,
     Slip2SureApplication,
     Slip2SureApplicationInput,
     Slip2SureBankSlip,
+    Slip2SureQr,
+    Slip2SureQrDisabled,
+    Slip2SureQrPng,
     Slip2SureSlip,
     Slip2SureTransactionList,
     Slip2SureTruemoney,
@@ -67,6 +72,7 @@ _AUTH_API_KEY = "api-key"
 _AUTH_USER_TOKEN = "user-token"
 
 _MANAGEMENT_PATH = "/management/application"
+_QR_PATH = "/qr/v1"
 
 # Magic bytes of the formats the API accepts, longest prefix first.
 _IMAGE_SIGNATURES: tuple[tuple[bytes, str, str], ...] = (
@@ -236,7 +242,9 @@ class Slip2SureAPI:
         _detect_image(file)
         return await self.scanBankSlipByBase64(base64.b64encode(file).decode("ascii"))
 
-    async def scanSlipByFile(self, file: bytes) -> Slip2SureSlip:
+    async def scanSlipByFile(
+        self, file: bytes, *, include_names: bool | None = None
+    ) -> Slip2SureSlip:
         """Verify a slip image of either kind, detected from its QR code.
 
         The server decides whether it is a Thai bank slip or a TrueMoney
@@ -246,8 +254,18 @@ class Slip2SureAPI:
 
         Args:
             file: The slip image as bytes. Must be PNG or JPEG.
+            include_names: TrueMoney slips only: whether the API reads both
+                parties' names off the image (``account_from_name`` /
+                ``account_to_name``). ``None`` leaves the API default
+                (``True``); pass ``False`` for a faster answer without them.
+                Bank slips ignore it.
         """
-        payload = await self._scan_image("/slip/v1/verifyByFile", file)
+        fields = (
+            None
+            if include_names is None
+            else {"include_names": "true" if include_names else "false"}
+        )
+        payload = await self._scan_image("/slip/v1/verifyByFile", file, fields)
         return Slip2SureSlip(**payload)
 
     async def scanSlipByPayload(self, payload: str) -> Slip2SureSlip:
@@ -265,11 +283,14 @@ class Slip2SureAPI:
         )
         return Slip2SureSlip(**body)
 
-    async def scanSlipByBase64(self, encoded: str) -> Slip2SureSlip:
+    async def scanSlipByBase64(
+        self, encoded: str, *, include_names: bool | None = None
+    ) -> Slip2SureSlip:
         """Verify a slip of either kind from a base64 encoded image.
 
         A ``data:image/png;base64,`` prefix is stripped if present, since the
-        API expects the bare encoding.
+        API expects the bare encoding. ``include_names`` is as in
+        :meth:`scanSlipByFile`.
         """
         encoded = _DATA_URL_PREFIX.sub("", encoded.strip()).strip()
         if not encoded:
@@ -277,22 +298,117 @@ class Slip2SureAPI:
                 ErrorCode.VALIDATE_ERROR.value, "base64 image is empty"
             )
 
+        json_body: dict[str, Any] = {"payload": encoded}
+        if include_names is not None:
+            json_body["include_names"] = include_names
         body = await self._request(
             "POST",
             "/slip/v1/verifyByBase64",
-            json_body={"payload": encoded},
+            json_body=json_body,
             retryable=True,
         )
         return Slip2SureSlip(**body)
 
-    async def scanSlipByImage(self, file: bytes) -> Slip2SureSlip:
+    async def scanSlipByImage(
+        self, file: bytes, *, include_names: bool | None = None
+    ) -> Slip2SureSlip:
         """Verify a slip of either kind by base64 encoding ``file`` for the caller.
 
         Prefer :meth:`scanSlipByFile`, which uploads the bytes directly. This
         exists for callers whose infrastructure cannot send multipart bodies.
         """
         _detect_image(file)
-        return await self.scanSlipByBase64(base64.b64encode(file).decode("ascii"))
+        return await self.scanSlipByBase64(
+            base64.b64encode(file).decode("ascii"), include_names=include_names
+        )
+
+    # --- Receiving QR codes ------------------------------------------------
+    #
+    # Generating a QR code costs no credit. Accounts with credit left, a
+    # top-up in the last 30 days, or a post-paid plan are unlimited; others
+    # get 100 free QR codes a day (QR_FREE_LIMIT_REACHED once used up). Each
+    # application may call these 120 times a minute, 20 for a CLONE sent as
+    # an image (RATE_LIMITED).
+
+    async def generateQr(
+        self,
+        type: QrType | str,
+        data: dict[str, Any],
+        *,
+        amount: float | str | None = None,
+        output: QrOutput | str | None = None,
+        size: int | None = None,
+    ) -> Slip2SureQr:
+        """Create a Thai QR Payment code to receive money.
+
+        Args:
+            type: A :class:`QrType`; it decides which ``data`` keys apply.
+            data: Who the QR code pays, such as ``{"phone": "0812345678"}``.
+                For ``QrType.CLONE``, ``data["image"]`` may be raw PNG / JPEG
+                bytes, which are base64 encoded for you.
+            amount: Amount in baht, at most 2 decimal places. ``None`` lets
+                the payer enter it. A string such as ``"150.00"`` is sent as
+                is, avoiding float rounding.
+            output: A :class:`QrOutput`; ``None`` leaves the API default.
+                ``QrOutput.URL`` stores the image behind a permanent link,
+                which :meth:`disableQrLink` closes. That variant is never
+                retried automatically, since a retried gateway error could
+                leave a second live link the caller never learns about.
+            size: Image width in pixels for ``QrOutput.BASE64``: 128-2048,
+                default 512.
+        """
+        output_value = None if output is None else _enum_value(output)
+        body, headers = await self._request(
+            "POST",
+            f"{_QR_PATH}/generate",
+            json_body=_qr_body(type, data, amount, output_value, size),
+            retryable=output_value != QrOutput.URL.value,
+            with_headers=True,
+        )
+        return Slip2SureQr(**body, free_remaining=_free_remaining(headers))
+
+    async def generateQrPng(
+        self,
+        type: QrType | str,
+        data: dict[str, Any],
+        *,
+        amount: float | str | None = None,
+        size: int | None = None,
+    ) -> Slip2SureQrPng:
+        """Create a receiving QR code as a PNG file.
+
+        Takes the same arguments as :meth:`generateQr`, without ``output``.
+        """
+        body, headers = await self._request(
+            "POST",
+            f"{_QR_PATH}/generate",
+            json_body=_qr_body(type, data, amount, "png", size),
+            retryable=True,
+            binary=True,
+            with_headers=True,
+        )
+        return Slip2SureQrPng(
+            png=body,
+            payload=headers.get("x-qr-payload", ""),
+            free_remaining=_free_remaining(headers),
+        )
+
+    async def disableQrLink(self, id: str) -> Slip2SureQrDisabled:
+        """Close a link made by :meth:`generateQr` with ``QrOutput.URL``.
+
+        The image is deleted and the link shows a "QR disabled" picture from
+        then on; it cannot be reopened. Closing a closed link again succeeds.
+        """
+        if not id:
+            raise Slip2SureValidationError(
+                ErrorCode.VALIDATE_ERROR.value, "QR link ID is empty"
+            )
+        if "/" in id:
+            raise Slip2SureValidationError(
+                ErrorCode.VALIDATE_ERROR.value, "QR link ID must not contain '/'"
+            )
+        body = await self._request("DELETE", f"{_QR_PATH}/{id}", retryable=True)
+        return Slip2SureQrDisabled(**body)
 
     # --- Transactions ------------------------------------------------------
 
@@ -502,8 +618,10 @@ class Slip2SureAPI:
             self._owns_session = True
         return self._session
 
-    async def _scan_image(self, path: str, file: bytes) -> dict[str, Any]:
-        """Upload an image to a verification endpoint."""
+    async def _scan_image(
+        self, path: str, file: bytes, fields: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        """Upload an image to a verification endpoint, with any extra form fields."""
         extension, mime = _detect_image(file)
 
         def build_form() -> FormData:
@@ -516,6 +634,8 @@ class Slip2SureAPI:
                 filename=f"{uuid.uuid4()}.{extension}",
                 content_type=mime,
             )
+            for name, value in (fields or {}).items():
+                form.add_field(name, value)
             return form
 
         return await self._request(
@@ -547,12 +667,17 @@ class Slip2SureAPI:
         retryable: bool = False,
         allow_empty: bool = False,
         expect: type = dict,
+        binary: bool = False,
+        with_headers: bool = False,
     ) -> Any:
         """Send a request, retrying transient failures, and return its JSON.
 
         ``retryable`` is False by default so a call with a side effect that
         must not happen twice, such as creating an application or rotating a
         key, is never retried behind the caller's back.
+
+        ``binary`` returns a success body as bytes instead of parsing it, and
+        ``with_headers`` returns ``(body, headers)``.
         """
         self._check_auth(auth)
 
@@ -582,7 +707,7 @@ class Slip2SureAPI:
                 async with session.request(
                     method,
                     url,
-                    headers=self._headers(auth),
+                    headers=self._headers(auth, binary=binary),
                     params=params or None,
                     json=json_body,
                     data=form_factory() if form_factory else None,
@@ -602,9 +727,14 @@ class Slip2SureAPI:
                         )
                         continue
 
-                    return self._parse_success(
-                        raw, response.status, allow_empty=allow_empty, expect=expect
+                    result = (
+                        raw
+                        if binary
+                        else self._parse_success(
+                            raw, response.status, allow_empty=allow_empty, expect=expect
+                        )
                     )
+                    return (result, response.headers.copy()) if with_headers else result
 
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 error = Slip2SureTransportError(f"request failed: {exc}")
@@ -615,9 +745,9 @@ class Slip2SureAPI:
 
         raise last_error or Slip2SureTransportError("request failed: timed out")
 
-    def _headers(self, auth: str) -> dict[str, str]:
+    def _headers(self, auth: str, *, binary: bool = False) -> dict[str, str]:
         headers = {
-            "Accept": "application/json",
+            "Accept": "image/png, application/json" if binary else "application/json",
             "User-Agent": f"slip2sure-py/{VERSION}",
             "x-api-version": self._api_version,
         }
@@ -697,6 +827,9 @@ class Slip2SureAPI:
     scan_slip_by_payload = scanSlipByPayload
     scan_slip_by_base64 = scanSlipByBase64
     scan_slip_by_image = scanSlipByImage
+    generate_qr = generateQr
+    generate_qr_png = generateQrPng
+    disable_qr_link = disableQrLink
     get_all_transactions = getAllTransactions
     get_user_credit = getUserCredit
     get_applications = getApplications
@@ -719,6 +852,38 @@ def _application_path(app_id: str, suffix: str = "") -> str:
             ErrorCode.VALIDATE_ERROR.value, "application ID must not contain '/'"
         )
     return f"{_MANAGEMENT_PATH}/{app_id}{suffix}"
+
+
+def _qr_body(
+    type: Any,
+    data: dict[str, Any],
+    amount: float | str | None,
+    output: str | None,
+    size: int | None,
+) -> dict[str, Any]:
+    """Build a QR generation body, base64 encoding a CLONE image given as bytes."""
+    if not type:
+        raise Slip2SureValidationError(ErrorCode.VALIDATE_ERROR.value, "QR type is empty")
+    data = dict(data or {})
+    image = data.get("image")
+    if isinstance(image, (bytes, bytearray, memoryview)):
+        image = bytes(image)
+        _, mime = _detect_image(image)
+        data["image"] = f"data:{mime};base64,{base64.b64encode(image).decode('ascii')}"
+    body: dict[str, Any] = {"type": _enum_value(type), "data": data}
+    if amount is not None:
+        body["amount"] = amount
+    if output is not None:
+        body["output"] = output
+    if size is not None:
+        body["size"] = size
+    return body
+
+
+def _free_remaining(headers: Any) -> int | None:
+    """Read ``x-qr-free-remaining``, absent for accounts without a daily quota."""
+    value = (headers.get("x-qr-free-remaining") or "").strip()
+    return int(value) if value.isdigit() else None
 
 
 def _format_time(value: datetime | str) -> str:
