@@ -74,6 +74,9 @@ the same function.
 | `scanSlipByBase64(encoded)` | `POST /slip/v1/verifyByBase64` (auto-detect) |
 | `scanSlipByImage(file)` | same, base64 encoding the image for you |
 | `getAllTransactions(...)` | `GET /transaction/getAllTransactions` |
+| `generateQr(type, data, ...)` | `POST /qr/v1/generate` |
+| `generateQrPng(type, data, ...)` | same, returning the PNG file |
+| `disableQrLink(id)` | `DELETE /qr/v1/:id` |
 
 ### Account and management — needs the User API Token
 
@@ -124,12 +127,59 @@ A slip that is neither kind raises `Slip2SureValidationError` with code
 `SLIP_INVALID`. `scanSlipByPayload`, `scanSlipByBase64` and `scanSlipByImage`
 work the same way.
 
+For a TrueMoney slip sent as an image, the API reads both parties' names off
+it. Pass `include_names=False` to `scanSlipByFile`, `scanSlipByBase64` or
+`scanSlipByImage` to skip that for a faster answer; `account_from_name` and
+`account_to_name` are then `None`. Bank slips ignore it.
+
 ### Bank slip from an image
 
 ```py
 with open("FILE_PATH", "rb") as f:
     result = await client.scanBankSlipByFile(f.read())
 ```
+
+### Receiving QR codes
+
+Generate a Thai QR Payment code for a customer to pay, optionally with the
+amount filled in. It costs no credit: accounts with credit left, a top-up in
+the last 30 days, or a post-paid plan are unlimited, and other accounts get 100
+free a day.
+
+```py
+from slip2sure import QrOutput, QrType
+
+# PromptPay to a phone number, with the image as a data URL
+qr = await client.generate_qr(
+    QrType.PROMPTPAY,
+    {"phone": "0812345678"},            # or national_id / ewallet_id
+    amount=150,
+    output=QrOutput.BASE64,
+)
+print(qr.payload, qr.image, qr.free_remaining)
+
+# A shop's existing QR code (as text, or a picture of it) with the amount added
+with open("shop-qr.jpg", "rb") as f:
+    clone = await client.generate_qr(QrType.CLONE, {"image": f.read()}, amount="150.00")
+
+# A permanent link for <img src>, closed later with disable_qr_link
+link = await client.generate_qr(
+    QrType.TRUEMONEY,
+    {"phone": "0812345678", "message": "Order #42"},
+    output=QrOutput.URL,
+)
+await client.disable_qr_link(link.id)
+
+# The image as a PNG file
+qr_png = await client.generate_qr_png(QrType.KSHOP, {"shop_id": "KB000000000001"}, size=512)
+with open("qr.png", "wb") as f:
+    f.write(qr_png.png)
+```
+
+`QrType` also has `BILLER`, `MAE_MANEE` and `TUNGNGERN`; see the
+[API reference](https://docs.slip2sure.com/api/generate-qr) for which `data`
+keys each takes. `output=QrOutput.URL` is never retried automatically, so a
+gateway error cannot leave a second live link behind.
 
 ### Transaction history
 
@@ -236,17 +286,19 @@ except Slip2SureError as exc:
 
 | Exception | Codes |
 | --- | --- |
-| `Slip2SureAuthError` | `INVALID_HEADER`, `UNAUTHORIZED`, `APPLICATION_LOCKED` |
-| `Slip2SureValidationError` | `VALIDATE_ERROR`, `FILE_REQUIRED`, `FILE_TOO_LARGE`, `FILE_NOT_SUPPORTED`, `SLIP_INVALID` |
-| `Slip2SureCreditError` | `CREDIT_INSUFFICIENT` (`CREDIT_INSUFFIENCT` in `2025-02-07`) |
-| `Slip2SureNotFoundError` | `SLIP_NOT_EXIST` |
+| `Slip2SureAuthError` | `INVALID_HEADER`, `UNAUTHORIZED`, `APPLICATION_LOCKED`, `IP_NOT_ALLOWED` |
+| `Slip2SureValidationError` | `VALIDATE_ERROR`, `PARAMETER_ERROR`, `FILE_REQUIRED`, `FILE_TOO_LARGE`, `FILE_NOT_SUPPORTED`, `SLIP_INVALID`, `QR_NOT_FOUND`, `QR_NOT_THAI_PAYMENT`, `QR_AMOUNT_LOCKED`, `QR_CRC_INVALID` |
+| `Slip2SureCreditError` | `CREDIT_INSUFFICIENT` (`CREDIT_INSUFFIENCT` in `2025-02-07`), `CREDIT_LIMIT_REACHED`, `ACCOUNT_SUSPENDED`, `QR_FREE_LIMIT_REACHED` |
+| `Slip2SureNotFoundError` | `SLIP_NOT_EXIST`, `SLIP_QRCODE_NOT_EXIST`, `TRANSACTION_NOT_EXIST`, `APPLICATION_NOT_EXIST`, `QR_NOT_EXIST` |
 | `Slip2SureServerError` | `SERVER_ERROR`, `SERVICE_ERROR`, `SERVICE_TIMEOUT` |
 | `Slip2SurePendingError` | `SLIP_PENDING` (`SLIP_BBL_PENDING` in `2025-02-07`) |
+| `Slip2SureRateLimitError` | `RATE_LIMITED`, once the SDK's own retries run out; wait `exc.retry_after` seconds |
 | `Slip2SureTransportError` | connection failures and timeouts |
 
-`Slip2SureAuthError` also covers `IP_NOT_ALLOWED`, and `Slip2SureNotFoundError`
-also covers `SLIP_QRCODE_NOT_EXIST` and `TRANSACTION_NOT_EXIST`; v1 defined
-none of those four codes.
+`Slip2SureCreditError` means the account cannot pay for the call: out of
+credit, over a post-paid Partner credit limit, suspended for an overdue
+post-paid invoice, or out of today's free QR codes (`exc.details` has `limit`
+and `reset_at`). None of them is charged; check `exc.code` to tell them apart.
 
 `Slip2SurePendingError` (HTTP 404) is worth handling on its own: the bank or
 TrueMoney has not confirmed the transfer yet, and the same slip succeeds on a

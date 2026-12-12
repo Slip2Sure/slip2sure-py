@@ -25,6 +25,7 @@ __all__ = [
     "Slip2SureNotFoundError",
     "Slip2SureServerError",
     "Slip2SurePendingError",
+    "Slip2SureRateLimitError",
     "Slip2SureTransportError",
 ]
 
@@ -32,7 +33,7 @@ __all__ = [
 class ErrorCode(str, Enum):
     """Error codes returned in the response's ``result`` field.
 
-    Documented at https://app.slip2sure.com/user/api/docs/errorcode
+    Documented at https://docs.slip2sure.com/error-codes
 
     The names follow API version ``2026-12-08``, which this SDK requests. The
     ``2025-02-07`` names (``SLIP_BBL_PENDING``, ``CREDIT_INSUFFIENCT``) stay
@@ -44,9 +45,15 @@ class ErrorCode(str, Enum):
     IP_NOT_ALLOWED = "IP_NOT_ALLOWED"
     VALIDATE_ERROR = "VALIDATE_ERROR"
     APPLICATION_LOCKED = "APPLICATION_LOCKED"
+    APPLICATION_NOT_EXIST = "APPLICATION_NOT_EXIST"
+    #: A post-paid Partner account is suspended for an overdue invoice.
+    ACCOUNT_SUSPENDED = "ACCOUNT_SUSPENDED"
+    PARAMETER_ERROR = "PARAMETER_ERROR"
     CREDIT_INSUFFICIENT = "CREDIT_INSUFFICIENT"
     #: Deprecated: API version ``2025-02-07`` name of ``CREDIT_INSUFFICIENT``.
     CREDIT_INSUFFIENCT = "CREDIT_INSUFFIENCT"
+    #: A post-paid Partner account has used up its credit limit.
+    CREDIT_LIMIT_REACHED = "CREDIT_LIMIT_REACHED"
     FILE_REQUIRED = "FILE_REQUIRED"
     FILE_TOO_LARGE = "FILE_TOO_LARGE"
     FILE_NOT_SUPPORTED = "FILE_NOT_SUPPORTED"
@@ -57,6 +64,20 @@ class ErrorCode(str, Enum):
     #: Deprecated: API version ``2025-02-07`` name of ``SLIP_PENDING``.
     SLIP_BBL_PENDING = "SLIP_BBL_PENDING"
     TRANSACTION_NOT_EXIST = "TRANSACTION_NOT_EXIST"
+    #: QR ``CLONE``: no QR code was found in the image.
+    QR_NOT_FOUND = "QR_NOT_FOUND"
+    #: QR ``CLONE``: the QR code is not a Thai QR Payment (PromptPay) code.
+    QR_NOT_THAI_PAYMENT = "QR_NOT_THAI_PAYMENT"
+    #: QR ``CLONE``: the shop's QR code already has an amount in it.
+    QR_AMOUNT_LOCKED = "QR_AMOUNT_LOCKED"
+    #: QR ``CLONE``: the QR code's CRC does not match; damaged or edited.
+    QR_CRC_INVALID = "QR_CRC_INVALID"
+    #: Today's free QR codes are used up; ``details`` has ``limit`` and ``reset_at``.
+    QR_FREE_LIMIT_REACHED = "QR_FREE_LIMIT_REACHED"
+    #: ``disableQrLink``: no link with this ID belongs to the application.
+    QR_NOT_EXIST = "QR_NOT_EXIST"
+    #: Too many QR requests this minute; wait ``retry_after`` seconds.
+    RATE_LIMITED = "RATE_LIMITED"
     SERVER_ERROR = "SERVER_ERROR"
     SERVICE_ERROR = "SERVICE_ERROR"
     SERVICE_TIMEOUT = "SERVICE_TIMEOUT"
@@ -170,11 +191,18 @@ class Slip2SureValidationError(Slip2SureError):
 
 
 class Slip2SureCreditError(Slip2SureError):
-    """The account has run out of verification credit."""
+    """The account cannot pay for the call.
+
+    Raised when it is out of credit (``CREDIT_INSUFFICIENT``), over its
+    post-paid credit limit (``CREDIT_LIMIT_REACHED``), suspended for an
+    overdue post-paid invoice (``ACCOUNT_SUSPENDED``), or out of today's free
+    QR codes (``QR_FREE_LIMIT_REACHED``). None of these is charged; check
+    :attr:`code` to tell them apart.
+    """
 
 
 class Slip2SureNotFoundError(Slip2SureError):
-    """The slip does not exist."""
+    """The slip, transaction, application or QR link does not exist."""
 
 
 class Slip2SureServerError(Slip2SureError):
@@ -187,6 +215,14 @@ class Slip2SurePendingError(Slip2SureError):
     Raised for ``SLIP_PENDING`` (``SLIP_BBL_PENDING`` in API version
     ``2025-02-07``), HTTP 404. The SDK does not retry it: wait
     :attr:`retry_after` seconds and send the same slip again.
+    """
+
+
+class Slip2SureRateLimitError(Slip2SureError):
+    """Too many requests this minute (``RATE_LIMITED``, HTTP 429).
+
+    The SDK already retries 429 after the server's ``Retry-After``; this is
+    raised once those retries run out. Wait :attr:`retry_after` seconds.
     """
 
 
@@ -206,6 +242,7 @@ _CODE_TO_ERROR: dict[str, type[Slip2SureError]] = {
     ErrorCode.UNAUTHORIZED.value: Slip2SureAuthError,
     ErrorCode.APPLICATION_LOCKED.value: Slip2SureAuthError,
     ErrorCode.IP_NOT_ALLOWED.value: Slip2SureAuthError,
+    ErrorCode.PARAMETER_ERROR.value: Slip2SureValidationError,
     ErrorCode.VALIDATE_ERROR.value: Slip2SureValidationError,
     ErrorCode.FILE_REQUIRED.value: Slip2SureValidationError,
     ErrorCode.FILE_TOO_LARGE.value: Slip2SureValidationError,
@@ -213,11 +250,22 @@ _CODE_TO_ERROR: dict[str, type[Slip2SureError]] = {
     # Returned by the auto-detect endpoints for a slip that is neither a bank
     # slip nor a TrueMoney slip.
     ErrorCode.SLIP_INVALID.value: Slip2SureValidationError,
+    # The shop QR code sent to a QR CLONE could not be used.
+    ErrorCode.QR_NOT_FOUND.value: Slip2SureValidationError,
+    ErrorCode.QR_NOT_THAI_PAYMENT.value: Slip2SureValidationError,
+    ErrorCode.QR_AMOUNT_LOCKED.value: Slip2SureValidationError,
+    ErrorCode.QR_CRC_INVALID.value: Slip2SureValidationError,
     ErrorCode.CREDIT_INSUFFICIENT.value: Slip2SureCreditError,
     ErrorCode.CREDIT_INSUFFIENCT.value: Slip2SureCreditError,
+    ErrorCode.CREDIT_LIMIT_REACHED.value: Slip2SureCreditError,
+    ErrorCode.ACCOUNT_SUSPENDED.value: Slip2SureCreditError,
+    ErrorCode.QR_FREE_LIMIT_REACHED.value: Slip2SureCreditError,
     ErrorCode.SLIP_NOT_EXIST.value: Slip2SureNotFoundError,
     ErrorCode.SLIP_QRCODE_NOT_EXIST.value: Slip2SureNotFoundError,
     ErrorCode.TRANSACTION_NOT_EXIST.value: Slip2SureNotFoundError,
+    ErrorCode.APPLICATION_NOT_EXIST.value: Slip2SureNotFoundError,
+    ErrorCode.QR_NOT_EXIST.value: Slip2SureNotFoundError,
+    ErrorCode.RATE_LIMITED.value: Slip2SureRateLimitError,
     # Retryable by the caller after a short wait, so it gets its own class.
     ErrorCode.SLIP_PENDING.value: Slip2SurePendingError,
     ErrorCode.SLIP_BBL_PENDING.value: Slip2SurePendingError,
