@@ -253,7 +253,7 @@ class TestIncludeNames(ClientTestCase):
         await client.scan_slip_by_file(png_bytes())
         self.assertNotIn("include_names", seen["form"])
         await client.scan_slip_by_base64("QUJD")
-        self.assertEqual(seen["json"], {"payload": "QUJD"})
+        self.assertEqual(seen["json"], {"payload": "data:image/jpeg;base64,QUJD"})
 
     async def test_sent_as_form_field_and_json_boolean(self):
         seen = {}
@@ -271,7 +271,7 @@ class TestIncludeNames(ClientTestCase):
         self.assertEqual(result.kind, SlipKind.TRUEMONEY)
 
         await client.scan_slip_by_base64("QUJD", include_names=False)
-        self.assertEqual(seen["json"], {"payload": "QUJD", "include_names": False})
+        self.assertEqual(seen["json"], {"payload": "data:image/jpeg;base64,QUJD", "include_names": False})
 
         await client.scan_slip_by_image(png_bytes(), include_names=True)
         self.assertIs(seen["json"]["include_names"], True)

@@ -86,9 +86,35 @@ _IMAGE_SIGNATURES: tuple[tuple[bytes, str, str], ...] = (
     (b"\xff\xd8\xff", "jpg", "image/jpeg"),
 )
 
-# The "data:image/png;base64," preamble browsers prepend, which the API does
-# not accept.
-_DATA_URL_PREFIX = re.compile(r"^data:[^;,]*(;[^;,]*)*,")
+# A data URL's "data:image/png;base64," preamble; group 1 is its type.
+_DATA_URL_PREFIX = re.compile(r"^data:([^;,]*)(?:;[^;,]*)*,")
+
+
+def _to_data_url(encoded: str) -> str:
+    """Write a base64 image as the ``data:image/<type>;base64,`` URL the API requires.
+
+    ``encoded`` may already be one. The type is read from the image itself,
+    since callers often label a JPEG as PNG; an unrecognised image keeps the
+    type it came with, for the API to judge.
+
+    Raises:
+        Slip2SureValidationError: if there is no image in ``encoded``.
+    """
+    encoded = encoded.strip()
+    prefix = _DATA_URL_PREFIX.match(encoded)
+    # Encoders that wrap lines are common, and the API refuses the line breaks.
+    data = "".join(encoded[prefix.end() if prefix else 0 :].split())
+    if not data:
+        raise Slip2SureValidationError(
+            ErrorCode.VALIDATE_ERROR.value, "base64 image is empty"
+        )
+
+    mime = "image/jpeg"
+    if data.startswith("iVBORw0KGgo"):
+        mime = "image/png"
+    elif not data.startswith("/9j/") and prefix and prefix[1].startswith("image/"):
+        mime = prefix[1]
+    return f"data:{mime};base64,{data}"
 
 
 def _detect_image(raw: bytes) -> tuple[str, str]:
@@ -238,16 +264,12 @@ class Slip2SureAPI:
     ) -> Slip2SureBankSlip:
         """Verify a bank slip from a base64 encoded image.
 
-        A ``data:image/png;base64,`` prefix is stripped if present, since the
-        API expects the bare encoding.
+        With or without a ``data:image/png;base64,`` prefix; the API needs
+        one, so it is added when missing.
         """
-        encoded = _DATA_URL_PREFIX.sub("", encoded.strip()).strip()
-        if not encoded:
-            raise Slip2SureValidationError(
-                ErrorCode.VALIDATE_ERROR.value, "base64 image is empty"
-            )
-
-        body = await self._scan_payload("/bank/v0/verifyByBase64", encoded, validate=validate)
+        body = await self._scan_payload(
+            "/bank/v0/verifyByBase64", _to_data_url(encoded), validate=validate
+        )
         return Slip2SureBankSlip(**body)
 
     async def scanBankSlipByImage(
@@ -313,18 +335,12 @@ class Slip2SureAPI:
     ) -> Slip2SureSlip:
         """Verify a slip of either kind from a base64 encoded image.
 
-        A ``data:image/png;base64,`` prefix is stripped if present, since the
-        API expects the bare encoding. ``include_names`` is as in
+        With or without a ``data:image/png;base64,`` prefix; the API needs
+        one, so it is added when missing. ``include_names`` is as in
         :meth:`scanSlipByFile`.
         """
-        encoded = _DATA_URL_PREFIX.sub("", encoded.strip()).strip()
-        if not encoded:
-            raise Slip2SureValidationError(
-                ErrorCode.VALIDATE_ERROR.value, "base64 image is empty"
-            )
-
         body = await self._scan_payload(
-            "/slip/v1/verifyByBase64", encoded, include_names, validate
+            "/slip/v1/verifyByBase64", _to_data_url(encoded), include_names, validate
         )
         return Slip2SureSlip(**body)
 

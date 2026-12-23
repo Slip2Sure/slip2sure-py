@@ -63,7 +63,7 @@ class TestScanSlip(ClientTestCase):
         self.assertEqual(seen["path"], "/slip/v1/verifyByPayload")
         self.assertEqual(seen["body"], {"payload": "QR"})
 
-    async def test_by_base64_strips_data_url(self):
+    async def test_by_base64_sends_a_data_url(self):
         seen = {}
 
         async def handler(request):
@@ -75,10 +75,10 @@ class TestScanSlip(ClientTestCase):
 
         await client.scanSlipByBase64("QUJD")
         self.assertEqual(seen["path"], "/slip/v1/verifyByBase64")
-        self.assertEqual(seen["body"], {"payload": "QUJD"})
+        self.assertEqual(seen["body"], {"payload": "data:image/jpeg;base64,QUJD"})
 
         await client.scanSlipByBase64("data:image/png;base64,QUJD")
-        self.assertEqual(seen["body"], {"payload": "QUJD"})
+        self.assertEqual(seen["body"], {"payload": "data:image/png;base64,QUJD"})
 
     async def test_by_image_encodes_for_the_caller(self):
         seen = {}
@@ -92,7 +92,7 @@ class TestScanSlip(ClientTestCase):
         await client.scanSlipByImage(png_bytes())
 
         self.assertEqual(seen["path"], "/slip/v1/verifyByBase64")
-        self.assertTrue(seen["body"]["payload"].startswith("iVBORw0KGgo"))
+        self.assertTrue(seen["body"]["payload"].startswith("data:image/png;base64,iVBORw0KGgo"))
 
         with self.assertRaises(Slip2SureValidationError):
             await client.scanSlipByImage(b"%PDF-1.4 not an image")

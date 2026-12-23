@@ -1,5 +1,6 @@
 """Tests for the endpoints added in 2.0, runnable with `python -m unittest`."""
 
+import base64
 import unittest
 
 from aiohttp import web
@@ -176,7 +177,7 @@ class TestBankSlipVariants(ClientTestCase):
         self.assertGreater(seen["size"], 0)
         self.assertEqual(result.info.amount, 100.50)
 
-    async def test_by_base64_strips_data_url(self):
+    async def test_by_base64_sends_the_data_url_the_api_requires(self):
         seen = {}
 
         async def handler(request):
@@ -186,16 +187,28 @@ class TestBankSlipVariants(ClientTestCase):
 
         client = self.client(await self.serve(handler))
 
-        await client.scanBankSlipByBase64("QUJD")
-        self.assertEqual(seen["path"], "/bank/v0/verifyByBase64")
-        self.assertEqual(seen["body"], {"payload": "QUJD"})
+        png = base64.b64encode(png_bytes()).decode()
+        jpeg = base64.b64encode(b"\xff\xd8\xff\xe0\x01\x02").decode()
+        for encoded, payload in (
+            (png, f"data:image/png;base64,{png}"),
+            (jpeg, f"data:image/jpeg;base64,{jpeg}"),
+            (f"data:image/png;base64,{png}", f"data:image/png;base64,{png}"),
+            # The image decides, not a wrong or useless label.
+            (f"data:image/png;base64,{jpeg}", f"data:image/jpeg;base64,{jpeg}"),
+            (f"data:application/octet-stream;base64,{png}", f"data:image/png;base64,{png}"),
+            ("data:image/webp;base64,QUJD", "data:image/webp;base64,QUJD"),
+            ("QUJD", "data:image/jpeg;base64,QUJD"),
+            # The API refuses line breaks inside the encoding.
+            (f" {png[:20]}\r\n{png[20:]}\n", f"data:image/png;base64,{png}"),
+        ):
+            with self.subTest(encoded=encoded[:40]):
+                await client.scanBankSlipByBase64(encoded)
+                self.assertEqual(seen["path"], "/bank/v0/verifyByBase64")
+                self.assertEqual(seen["body"], {"payload": payload})
 
-        # A browser's data URL prefix must be stripped, not sent.
-        await client.scanBankSlipByBase64("data:image/png;base64,QUJD")
-        self.assertEqual(seen["body"], {"payload": "QUJD"})
-
-        with self.assertRaises(Slip2SureValidationError):
-            await client.scanBankSlipByBase64("   ")
+        for bad in ("   ", "data:image/png;base64,"):
+            with self.assertRaises(Slip2SureValidationError):
+                await client.scanBankSlipByBase64(bad)
 
     async def test_by_image_encodes_for_the_caller(self):
         seen = {}
@@ -207,7 +220,7 @@ class TestBankSlipVariants(ClientTestCase):
         client = self.client(await self.serve(handler))
         await client.scanBankSlipByImage(png_bytes())
 
-        self.assertTrue(seen["body"]["payload"].startswith("iVBORw0KGgo"))
+        self.assertTrue(seen["body"]["payload"].startswith("data:image/png;base64,iVBORw0KGgo"))
 
         # A non-image must still be rejected locally.
         with self.assertRaises(Slip2SureValidationError):
