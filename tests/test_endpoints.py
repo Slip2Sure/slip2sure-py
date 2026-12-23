@@ -116,7 +116,7 @@ APP_OK = {
 
 
 class TestTruemoneyVersions(ClientTestCase):
-    async def test_default_uses_v2_and_exposes_new_fields(self):
+    async def test_default_uses_v3_and_exposes_new_fields(self):
         seen = {}
 
         async def handler(request):
@@ -130,7 +130,7 @@ class TestTruemoneyVersions(ClientTestCase):
         client = self.client(await self.serve(handler))
         result = await client.scanTruemoneySlip(png_bytes())
 
-        self.assertEqual(seen["path"], "/truemoney/v2/verify")
+        self.assertEqual(seen["path"], "/truemoney/v3/verifyByFile")
         self.assertEqual(seen["field"], "image")
         self.assertEqual(result.info.payload, "00441999")
         self.assertEqual(result.info.account_from_name, "นายสหกิจ สม***")

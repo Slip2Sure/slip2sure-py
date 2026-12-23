@@ -63,7 +63,7 @@ the same function.
 
 | Method | API |
 | --- | --- |
-| `scanTruemoneySlip(file)` | `POST /truemoney/v2/verify` |
+| `scanTruemoneySlip(file)` | `POST /truemoney/v3/verifyByFile` |
 | `scanTruemoneySlipV1(file)` | `POST /truemoney/v1/verify` (deprecated) |
 | `scanBankSlipByPayload(payload)` | `POST /bank/v0/verifyByPayload` |
 | `scanBankSlipByFile(file)` | `POST /bank/v0/verifyByFile` |
@@ -138,6 +138,39 @@ it. Pass `include_names=False` to `scanSlipByFile`, `scanSlipByBase64` or
 with open("FILE_PATH", "rb") as f:
     result = await client.scanBankSlipByFile(f.read())
 ```
+
+### Check the amount, time, receiver and duplicates
+
+Pass `validate` to any `scan*` method (except `scanTruemoneySlipV1`) and the API
+compares the slip with your order:
+
+```py
+slip = await client.scan_slip_by_file(
+    image,
+    validate={
+        "amount": order.total,          # or {"op": "gte", "value": 100}
+        "max_age": order.created_at,    # an aware datetime, or a number of minutes
+        "receivers": [                  # any one may match
+            {"account": "1234556780", "bank": "KBANK"},
+            {"promptpay": "0881112222"},
+        ],
+        "check_duplicate": True,        # already verified by your application
+    },
+)
+
+if not slip.validate_result.passed:
+    print(slip.validate_result.failed)  # e.g. ["amount", "duplicate"]
+```
+
+It only reports. A slip that does not pass is still returned and charged, so
+check `passed` yourself. Without `check_duplicate`, `passed` being true does not
+mean the slip is unused. Keep `transRef` / `transaction_id` with the order as
+well: two requests for the same slip at the same moment can both say it is new.
+
+`amount` also takes a `Decimal`. A naive `datetime` is refused, since it could
+be local time or UTC. When the API refuses a condition,
+`exc.details["fields"]` says which. All conditions:
+[docs](https://docs.slip2sure.com/validate).
 
 ### Receiving QR codes
 
@@ -241,6 +274,12 @@ errors and timeouts. `500` is deliberately **not** retried: verification costs
 credit, and a request that failed after being processed could otherwise be
 billed twice.
 
+With `check_duplicate` in `validate`, only `429` and `503` are retried. After a
+connection error, timeout, `408`, `502` or `504` the slip may already have been
+verified, and a retry would report the customer's new slip as a duplicate. The
+call fails instead; if you send the slip again, `is_duplicate` can be true
+because of your own first attempt.
+
 `createApplication` and `rotateApplicationApiKey` are never retried at all,
 whatever the status: a retried gateway error could create a second application
 or rotate the key twice and discard the key the first attempt returned.
@@ -324,7 +363,7 @@ intact, rather than being flattened or raising a `KeyError`.
 - **Optional fields now default instead of being required.** A slip whose
   account omitted `name` used to fail validation outright; `ref1`–`ref3`,
   `paidLocalCurrency`, `countryCode` and `toMerchantId` are likewise optional.
-- **`scanTruemoneySlip` now calls the v2 endpoint**, which also returns
+- **`scanTruemoneySlip` now calls a newer endpoint** (v3 since 2.4.0), which also returns
   `info.payload`, `info.account_from_name` and `info.account_to_name`. The v1
   endpoint is still reachable as `scanTruemoneySlipV1`.
 - **`Slip2SureBankSlip` and `Slip2SureTruemoney` inherit `Slip2SureBase`.**

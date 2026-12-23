@@ -4,4 +4,4 @@ setup.py reads this file, so the version can no longer drift between the
 package and its metadata.
 """
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"

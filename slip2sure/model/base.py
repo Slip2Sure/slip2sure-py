@@ -1,5 +1,7 @@
 from pydantic import BaseModel
 
+from .validate import Slip2SureValidateResult
+
 __all__ = ["Slip2SureCredit", "Slip2SureBase"]
 
 
@@ -18,3 +20,5 @@ class Slip2SureBase(BaseModel):
     # Whether this slip had already been verified before, which is how
     # duplicate slips are detected.
     is_exist: bool
+    # The outcome of the call's ``validate``; None when it had none.
+    validate_result: Slip2SureValidateResult | None = None

@@ -1,4 +1,5 @@
 from .base import *
+from .validate import *
 from .bankslip import *
 from .truemoney import *
 from .transaction import *

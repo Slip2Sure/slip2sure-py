@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from enum import Enum
 from types import TracebackType
 from typing import Any, Callable
@@ -36,6 +37,7 @@ from .model import (
     Slip2SureTransactionList,
     Slip2SureTruemoney,
     Slip2SureUserCredit,
+    Slip2SureValidate,
     SlipType,
     TransactionStatus,
 )
@@ -66,6 +68,10 @@ _MAX_RETRY_BACKOFF = 10.0
 # retrying it could bill the caller twice. The statuses below all mean the
 # request did not reach or complete processing.
 _RETRYABLE_STATUS = frozenset({408, 429, 502, 503, 504})
+
+# The retryable statuses that can also mean the API did the work and only its
+# answer was lost on the way back.
+_LOST_ANSWER_STATUS = frozenset({408, 502, 504})
 
 # Which credential a request authenticates with.
 _AUTH_API_KEY = "api-key"
@@ -132,6 +138,10 @@ class Slip2SureAPI:
         async with Slip2SureAPI("YOUR_API_KEY") as client:
             result = await client.scanBankSlipByPayload("YOUR_QR_CODE")
 
+    The methods that verify a slip take ``validate``, conditions the API
+    compares with the slip and reports in ``result.validate_result``; see
+    :class:`Slip2SureValidate`.
+
     Every method is available in camelCase, matching earlier releases, and in
     snake_case for callers who prefer PEP 8 naming.
     """
@@ -162,46 +172,55 @@ class Slip2SureAPI:
 
     # --- Slip verification -------------------------------------------------
 
-    async def scanTruemoneySlip(self, file: bytes) -> Slip2SureTruemoney:
-        """Verify a TrueMoney Wallet slip image against the v2 endpoint.
+    async def scanTruemoneySlip(
+        self,
+        file: bytes,
+        *,
+        include_names: bool | None = None,
+        validate: Slip2SureValidate | None = None,
+    ) -> Slip2SureTruemoney:
+        """Verify a TrueMoney Wallet slip image against the v3 endpoint.
 
-        v2 also returns the slip's payload and both parties' names.
+        v3 also returns the slip's payload and both parties' names.
 
         Args:
             file: The slip image as bytes. Must be PNG or JPEG; the format is
                 detected from the contents, not from a filename.
+            include_names: As in :meth:`scanSlipByFile`.
+            validate: Conditions to compare with the slip.
 
         Raises:
             Slip2SureError: if the API rejects the request or is unreachable.
         """
-        payload = await self._scan_image("/truemoney/v2/verify", file)
+        payload = await self._scan_image(
+            "/truemoney/v3/verifyByFile", file, include_names, validate
+        )
         return Slip2SureTruemoney(**payload)
 
     async def scanTruemoneySlipV1(self, file: bytes) -> Slip2SureTruemoney:
         """Verify a TrueMoney Wallet slip image against the v1 endpoint.
 
-        Deprecated: use :meth:`scanTruemoneySlip`, which calls v2. v1 omits
+        Deprecated: use :meth:`scanTruemoneySlip`, which calls v3. v1 omits
         ``payload``, ``account_from_name`` and ``account_to_name``.
         """
         payload = await self._scan_image("/truemoney/v1/verify", file)
         return Slip2SureTruemoney(**payload)
 
-    async def scanBankSlipByPayload(self, payload: str) -> Slip2SureBankSlip:
+    async def scanBankSlipByPayload(
+        self, payload: str, *, validate: Slip2SureValidate | None = None
+    ) -> Slip2SureBankSlip:
         """Verify a bank slip from the payload encoded in its QR code."""
         if not payload:
             raise Slip2SureValidationError(
                 ErrorCode.VALIDATE_ERROR.value, "payload is empty"
             )
 
-        body = await self._request(
-            "POST",
-            "/bank/v0/verifyByPayload",
-            json_body={"payload": payload},
-            retryable=True,
-        )
+        body = await self._scan_payload("/bank/v0/verifyByPayload", payload, validate=validate)
         return Slip2SureBankSlip(**body)
 
-    async def scanBankSlipByFile(self, file: bytes) -> Slip2SureBankSlip:
+    async def scanBankSlipByFile(
+        self, file: bytes, *, validate: Slip2SureValidate | None = None
+    ) -> Slip2SureBankSlip:
         """Verify a bank slip from its image.
 
         Use this when the QR code has not been decoded yet.
@@ -209,10 +228,14 @@ class Slip2SureAPI:
         Args:
             file: The slip image as bytes. Must be PNG or JPEG.
         """
-        payload = await self._scan_image("/bank/v0/verifyByFile", file)
+        payload = await self._scan_image(
+            "/bank/v0/verifyByFile", file, validate=validate
+        )
         return Slip2SureBankSlip(**payload)
 
-    async def scanBankSlipByBase64(self, encoded: str) -> Slip2SureBankSlip:
+    async def scanBankSlipByBase64(
+        self, encoded: str, *, validate: Slip2SureValidate | None = None
+    ) -> Slip2SureBankSlip:
         """Verify a bank slip from a base64 encoded image.
 
         A ``data:image/png;base64,`` prefix is stripped if present, since the
@@ -224,15 +247,12 @@ class Slip2SureAPI:
                 ErrorCode.VALIDATE_ERROR.value, "base64 image is empty"
             )
 
-        body = await self._request(
-            "POST",
-            "/bank/v0/verifyByBase64",
-            json_body={"payload": encoded},
-            retryable=True,
-        )
+        body = await self._scan_payload("/bank/v0/verifyByBase64", encoded, validate=validate)
         return Slip2SureBankSlip(**body)
 
-    async def scanBankSlipByImage(self, file: bytes) -> Slip2SureBankSlip:
+    async def scanBankSlipByImage(
+        self, file: bytes, *, validate: Slip2SureValidate | None = None
+    ) -> Slip2SureBankSlip:
         """Verify a bank slip by base64 encoding ``file`` for the caller.
 
         Prefer :meth:`scanBankSlipByFile`, which uploads the bytes directly
@@ -240,10 +260,16 @@ class Slip2SureAPI:
         for callers whose infrastructure cannot send multipart bodies.
         """
         _detect_image(file)
-        return await self.scanBankSlipByBase64(base64.b64encode(file).decode("ascii"))
+        return await self.scanBankSlipByBase64(
+            base64.b64encode(file).decode("ascii"), validate=validate
+        )
 
     async def scanSlipByFile(
-        self, file: bytes, *, include_names: bool | None = None
+        self,
+        file: bytes,
+        *,
+        include_names: bool | None = None,
+        validate: Slip2SureValidate | None = None,
     ) -> Slip2SureSlip:
         """Verify a slip image of either kind, detected from its QR code.
 
@@ -259,32 +285,31 @@ class Slip2SureAPI:
                 ``account_to_name``). ``None`` leaves the API default
                 (``True``); pass ``False`` for a faster answer without them.
                 Bank slips ignore it.
+            validate: Conditions to compare with the slip.
         """
-        fields = (
-            None
-            if include_names is None
-            else {"include_names": "true" if include_names else "false"}
+        payload = await self._scan_image(
+            "/slip/v1/verifyByFile", file, include_names, validate
         )
-        payload = await self._scan_image("/slip/v1/verifyByFile", file, fields)
         return Slip2SureSlip(**payload)
 
-    async def scanSlipByPayload(self, payload: str) -> Slip2SureSlip:
+    async def scanSlipByPayload(
+        self, payload: str, *, validate: Slip2SureValidate | None = None
+    ) -> Slip2SureSlip:
         """Verify a slip of either kind from the payload in its QR code."""
         if not payload:
             raise Slip2SureValidationError(
                 ErrorCode.VALIDATE_ERROR.value, "payload is empty"
             )
 
-        body = await self._request(
-            "POST",
-            "/slip/v1/verifyByPayload",
-            json_body={"payload": payload},
-            retryable=True,
-        )
+        body = await self._scan_payload("/slip/v1/verifyByPayload", payload, validate=validate)
         return Slip2SureSlip(**body)
 
     async def scanSlipByBase64(
-        self, encoded: str, *, include_names: bool | None = None
+        self,
+        encoded: str,
+        *,
+        include_names: bool | None = None,
+        validate: Slip2SureValidate | None = None,
     ) -> Slip2SureSlip:
         """Verify a slip of either kind from a base64 encoded image.
 
@@ -298,19 +323,17 @@ class Slip2SureAPI:
                 ErrorCode.VALIDATE_ERROR.value, "base64 image is empty"
             )
 
-        json_body: dict[str, Any] = {"payload": encoded}
-        if include_names is not None:
-            json_body["include_names"] = include_names
-        body = await self._request(
-            "POST",
-            "/slip/v1/verifyByBase64",
-            json_body=json_body,
-            retryable=True,
+        body = await self._scan_payload(
+            "/slip/v1/verifyByBase64", encoded, include_names, validate
         )
         return Slip2SureSlip(**body)
 
     async def scanSlipByImage(
-        self, file: bytes, *, include_names: bool | None = None
+        self,
+        file: bytes,
+        *,
+        include_names: bool | None = None,
+        validate: Slip2SureValidate | None = None,
     ) -> Slip2SureSlip:
         """Verify a slip of either kind by base64 encoding ``file`` for the caller.
 
@@ -319,7 +342,9 @@ class Slip2SureAPI:
         """
         _detect_image(file)
         return await self.scanSlipByBase64(
-            base64.b64encode(file).decode("ascii"), include_names=include_names
+            base64.b64encode(file).decode("ascii"),
+            include_names=include_names,
+            validate=validate,
         )
 
     # --- Receiving QR codes ------------------------------------------------
@@ -619,10 +644,20 @@ class Slip2SureAPI:
         return self._session
 
     async def _scan_image(
-        self, path: str, file: bytes, fields: dict[str, str] | None = None
+        self,
+        path: str,
+        file: bytes,
+        include_names: bool | None = None,
+        validate: Slip2SureValidate | None = None,
     ) -> dict[str, Any]:
-        """Upload an image to a verification endpoint, with any extra form fields."""
+        """Upload an image to a verification endpoint, its options as form fields."""
         extension, mime = _detect_image(file)
+        fields: dict[str, str] = {}
+        if include_names is not None:
+            fields["include_names"] = "true" if include_names else "false"
+        conditions = _validate_body(validate)
+        if conditions is not None:
+            fields["validate"] = json.dumps(conditions)
 
         def build_form() -> FormData:
             # Rebuilt per attempt because an aiohttp FormData is consumed by
@@ -634,12 +669,38 @@ class Slip2SureAPI:
                 filename=f"{uuid.uuid4()}.{extension}",
                 content_type=mime,
             )
-            for name, value in (fields or {}).items():
+            for name, value in fields.items():
                 form.add_field(name, value)
             return form
 
         return await self._request(
-            "POST", path, form_factory=build_form, retryable=True
+            "POST",
+            path,
+            form_factory=build_form,
+            retryable=True,
+            no_retry_if_lost=_checks_duplicate(validate),
+        )
+
+    async def _scan_payload(
+        self,
+        path: str,
+        payload: str,
+        include_names: bool | None = None,
+        validate: Slip2SureValidate | None = None,
+    ) -> dict[str, Any]:
+        """Post a JSON ``{"payload": ...}`` body, with the options it takes."""
+        json_body: dict[str, Any] = {"payload": payload}
+        if include_names is not None:
+            json_body["include_names"] = include_names
+        conditions = _validate_body(validate)
+        if conditions is not None:
+            json_body["validate"] = conditions
+        return await self._request(
+            "POST",
+            path,
+            json_body=json_body,
+            retryable=True,
+            no_retry_if_lost=_checks_duplicate(validate),
         )
 
     def _check_auth(self, auth: str) -> None:
@@ -665,6 +726,7 @@ class Slip2SureAPI:
         params: dict[str, str] | None = None,
         auth: str = _AUTH_API_KEY,
         retryable: bool = False,
+        no_retry_if_lost: bool = False,
         allow_empty: bool = False,
         expect: type = dict,
         binary: bool = False,
@@ -675,6 +737,8 @@ class Slip2SureAPI:
         ``retryable`` is False by default so a call with a side effect that
         must not happen twice, such as creating an application or rotating a
         key, is never retried behind the caller's back.
+        ``no_retry_if_lost`` narrows it to failures where the request was
+        certainly not processed, for calls whose answer changes when repeated.
 
         ``binary`` returns a success body as bytes instead of parsing it, and
         ``with_headers`` returns ``(body, headers)``.
@@ -719,7 +783,14 @@ class Slip2SureAPI:
                         error = self._parse_error(
                             raw, response.status, response.headers
                         )
-                        if is_last or response.status not in _RETRYABLE_STATUS:
+                        if (
+                            is_last
+                            or response.status not in _RETRYABLE_STATUS
+                            or (
+                                no_retry_if_lost
+                                and response.status in _LOST_ANSWER_STATUS
+                            )
+                        ):
                             raise error
                         last_error = error
                         retry_after = _parse_retry_after(
@@ -738,7 +809,7 @@ class Slip2SureAPI:
 
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 error = Slip2SureTransportError(f"request failed: {exc}")
-                if is_last:
+                if is_last or no_retry_if_lost:
                     raise error from exc
                 last_error = error
                 continue
@@ -852,6 +923,38 @@ def _application_path(app_id: str, suffix: str = "") -> str:
             ErrorCode.VALIDATE_ERROR.value, "application ID must not contain '/'"
         )
     return f"{_MANAGEMENT_PATH}/{app_id}{suffix}"
+
+
+def _checks_duplicate(validate: Slip2SureValidate | None) -> bool:
+    return bool(validate and validate.get("check_duplicate"))
+
+
+def _validate_body(validate: Slip2SureValidate | None) -> dict[str, Any] | None:
+    """Turn ``validate`` into the JSON the API takes.
+
+    Only types JSON lacks are converted; the conditions themselves are the
+    API's to judge (``VALIDATE_ERROR``, not charged).
+    """
+    if validate is None:
+        return None
+    body: dict[str, Any] = dict(validate)
+
+    max_age = body.get("max_age")
+    if isinstance(max_age, datetime):
+        # A naive datetime could be local time or UTC, seven hours apart.
+        if max_age.utcoffset() is None:
+            raise Slip2SureValidationError(
+                ErrorCode.VALIDATE_ERROR.value,
+                "validate max_age must be a timezone-aware datetime",
+            )
+        body["max_age"] = max_age.isoformat()
+
+    amount = body.get("amount")
+    if isinstance(amount, Decimal):
+        body["amount"] = float(amount)
+    elif isinstance(amount, dict) and isinstance(amount.get("value"), Decimal):
+        body["amount"] = {**amount, "value": float(amount["value"])}
+    return body
 
 
 def _qr_body(
